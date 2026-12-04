@@ -1,0 +1,458 @@
+import http from 'node:http';
+import { AddressInfo } from 'node:net';
+
+export const DEFAULT_MCP_PORT = 47920;
+
+export interface MCPToolDefinition {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: Record<string, any>;
+  annotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    openWorldHint?: boolean;
+  };
+}
+
+export interface MCPContentBlock {
+  type: 'text' | 'image';
+  text?: string;
+  data?: string;
+  mimeType?: string;
+}
+
+export interface MCPClientInfo {
+  id: string;
+  name: string;
+  lastSeen: number;
+}
+
+const num = (description: string) => ({ type: 'number', description });
+const str = (description: string) => ({ type: 'string', description });
+const bool = (description: string) => ({ type: 'boolean', description });
+
+function def(
+  name: string,
+  title: string,
+  description: string,
+  properties: Record<string, any> = {},
+  required: string[] = [],
+  readOnlyHint = false
+): MCPToolDefinition {
+  return {
+    name,
+    title,
+    description,
+    inputSchema: { type: 'object', properties, required },
+    annotations: { readOnlyHint, destructiveHint: false, openWorldHint: false },
+  };
+}
+
+export const MCP_INSTRUCTIONS =
+  'Editroom is a video editor. Times are in seconds. Video tracks are V1, V2, ... (V1 is bottom; higher tracks cover lower ones) and audio tracks are A1, A2, .... ' +
+  'A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. Placing, moving or trimming over another clip on the same track overwrites what is underneath. ' +
+  'Start with get_project and list_media; analyze_media finds a song\'s beats/BPM; look_at_media shows frames of a clip; get_frame shows the rendered cut; search_media searches notes and transcripts. ' +
+  'Each edit creates one undo step and can be undone with history.';
+
+export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
+  def('get_project', 'Get project', 'The sequence (size, fps, length), tracks, markers, in/out, captions, and every clip.', {}, [], true),
+  def('list_media', 'List media', 'Everything in the media library: id, name, kind, duration, size, fps, notes, beats BPM, and transcript status.', {}, [], true),
+  def('list_looks', 'List looks', 'The built-in color looks for set_grade.', {}, [], true),
+  def('import_media', 'Import media', 'Adds files to the media library.', {
+    paths: { type: 'array', items: { type: 'string' }, description: 'Absolute Windows file paths.' },
+  }, ['paths']),
+  def('analyze_media', 'Analyze media', 'Analyzes an audio or video file for BPM, beats, and bar starts.', {
+    asset_id: str('A library item id.'),
+  }, ['asset_id'], true),
+  def('get_transcript', 'Get transcript', 'Returns the speech transcript of an asset with sentence and word timestamps.', {
+    asset_id: str('A library item id.'),
+    words: bool('Include word-level timestamps (default false).'),
+  }, ['asset_id'], true),
+  def('look_at_media', 'Look at media', 'Returns a contact sheet JPEG of frames from a video or photo.', {
+    asset_id: str('A library item id.'),
+    frames: { type: 'integer', description: 'Number of frames (default 6, max 12).' },
+    times: { type: 'array', items: { type: 'number' }, description: 'Specific timestamps in seconds (max 12).' },
+  }, ['asset_id'], true),
+  def('note_media', 'Note media', 'Saves descriptive notes on a library item for future reference.', {
+    asset_id: str('A library item id.'),
+    notes: str('Short description of the clip contents and best moments.'),
+  }, ['asset_id', 'notes']),
+  def('get_frame', 'Get frame', 'Renders and returns a PNG frame of the timeline at a given time (default: playhead).', {
+    time: num('Timeline time in seconds.'),
+  }, [], true),
+  def('search_media', 'Search media', 'Searches library items by notes/name or spoken transcript text.', {
+    shows: str('Keyword to match against name or notes.'),
+    said: str('Spoken phrase to match in transcripts.'),
+  }, [], true),
+  def('add_clip', 'Add clip', 'Places a library item onto the timeline (video with sound brings a linked audio clip).', {
+    asset_id: str('A library item id.'),
+    start: num('Timeline start in seconds (default: end of track).'),
+    track: str('V1, V2... or A1, A2...'),
+    source_start: num('Start offset in source file (default 0).'),
+    duration: num('Duration in seconds.'),
+  }, ['asset_id']),
+  def('add_title', 'Add title', 'Adds a text title clip.', {
+    text: str('Title words.'),
+    start: num('Timeline start (default 0).'),
+    duration: num('Duration in seconds (default 3).'),
+    track: str('Target video track (default: free track above V1).'),
+  }, ['text']),
+  def('add_solid', 'Add solid', 'Adds a solid color clip.', {
+    color: str('Hex color like #000000.'),
+    start: num('Timeline start (default 0).'),
+    duration: num('Duration in seconds (default 3).'),
+    track: str('Target video track.'),
+  }),
+  def('move_clip', 'Move clip', 'Moves a clip (and its linked partner) in time and/or to another track of the same kind.', {
+    clip_id: str('Clip id.'),
+    start: num('New start in seconds.'),
+    track: str('Optional target track (V1, A1...).'),
+  }, ['clip_id', 'start']),
+  def('trim_clip', 'Trim clip', 'Moves a clip start and/or end edge on the timeline.', {
+    clip_id: str('Clip id.'),
+    start: num('New start edge in seconds.'),
+    end: num('New end edge in seconds.'),
+  }, ['clip_id']),
+  def('split_clip', 'Split clip', 'Splits a clip (and linked partner) at timeline time.', {
+    clip_id: str('Clip id.'),
+    at: num('Timeline time in seconds inside the clip.'),
+  }, ['clip_id', 'at']),
+  def('delete_clips', 'Delete clips', 'Deletes clips and linked partners, optionally ripple-closing gaps.', {
+    clip_ids: { type: 'array', items: { type: 'string' }, description: 'Clip ids to delete.' },
+    ripple: bool('Close left-behind gaps (default false).'),
+  }, ['clip_ids']),
+  def('duplicate_clip', 'Duplicate clip', 'Duplicates a clip (and linked partner).', {
+    clip_id: str('Clip id.'),
+    start: num('Optional target start time.'),
+  }, ['clip_id']),
+  def('detach_audio', 'Detach audio', 'Unlinks a video clip from its audio clip.', {
+    clip_id: str('Clip id.'),
+  }, ['clip_id']),
+  def('freeze_frame', 'Freeze frame', 'Toggles freeze frame on a video clip.', {
+    clip_id: str('Clip id.'),
+  }, ['clip_id']),
+  def('reverse_clip', 'Reverse clip', 'Reverses playback direction on a video/audio clip.', {
+    clip_id: str('Clip id.'),
+  }, ['clip_id']),
+  def('set_speed', 'Set speed', 'Sets constant playback speed (0.05..100).', {
+    clip_id: str('Clip id.'),
+    speed: num('Speed multiplier (1 is normal, 0.5 slow-mo, 2 timelapse).'),
+  }, ['clip_id', 'speed']),
+  def('set_speed_ramp', 'Set speed ramp', 'Applies or removes a smooth speed ramp on a clip.', {
+    clip_id: str('Clip id.'),
+    speed: num('Target speed from `from` to `to`.'),
+    from: num('Source seconds where speed reaches target.'),
+    to: num('Source seconds where speed eases back.'),
+    ease: num('Ease duration in seconds (default 0.4).'),
+    around: num('Surrounding speed (default 1).'),
+    remove: bool('Remove existing speed ramp.'),
+  }, ['clip_id']),
+  def('set_grade', 'Set color grade', 'Sets built-in look, .cube LUT path, exposure, contrast, saturation, temperature, tint, or tonal levels.', {
+    clip_ids: { type: 'array', items: { type: 'string' } },
+    look: str('Built-in look name from list_looks, .cube path, or "none".'),
+    look_intensity: num('0..1'),
+    exposure: num('-2..2'),
+    contrast: num('-50..50'),
+    saturation: num('-100..100'),
+    temperature: num('-50..50'),
+    tint: num('-50..50'),
+    shadows_level: num('-100..100'),
+    midtones_level: num('-100..100'),
+    highlights_level: num('-100..100'),
+    enabled: bool('Enable or bypass grade.'),
+  }, ['clip_ids']),
+  def('set_audio', 'Set audio & fades', 'Sets clip gain dB and fade in/out durations.', {
+    clip_id: str('Clip id.'),
+    gain_db: num('-60..12 dB'),
+    fade_in: num('Fade in seconds.'),
+    fade_out: num('Fade out seconds.'),
+  }, ['clip_id']),
+  def('set_transition', 'Set transition', 'Sets incoming transition on a clip.', {
+    clip_id: str('Later clip id.'),
+    kind: { type: 'string', enum: ['dissolve', 'dipToBlack', 'wipe', 'none'] },
+    duration: num('Duration in seconds (default 0.5).'),
+  }, ['clip_id', 'kind']),
+  def('set_transform', 'Set transform', 'Sets scale and X/Y position offset.', {
+    clip_id: str('Clip id.'),
+    scale: num('Scale factor (1 = fit).'),
+    x: num('Horizontal offset fraction (-5..5).'),
+    y: num('Vertical offset fraction (-5..5).'),
+    reset: bool('Reset transform to identity.'),
+  }, ['clip_id']),
+  def('set_title_style', 'Set title style', 'Updates text, font, size, color, or position of a title clip.', {
+    clip_id: str('Title clip id.'),
+    text: str('New title words.'),
+    size: num('Font size relative to 1080p.'),
+    color: str('Hex color like #FFFFFF.'),
+    x: num('0..1 horizontal position.'),
+    y: num('0..1 vertical position.'),
+    bold: bool('Bold weight.'),
+  }, ['clip_id']),
+  def('set_solid_color', 'Set solid color', 'Changes a solid clip color.', {
+    clip_id: str('Solid clip id.'),
+    color: str('Hex color like #000000.'),
+  }, ['clip_id', 'color']),
+  def('set_captions', 'Set captions', 'Generates or configures speech captions from transcribed audio clips.', {
+    clip_ids: { type: 'array', items: { type: 'string' }, description: 'Target clips (omit for all transcribed clips).' },
+    remove: bool('Clear captions.'),
+    size: num('Font size 28..140.'),
+    position: num('Vertical position 0.1..0.95.'),
+    highlight: bool('Highlight active spoken word.'),
+    hidden: bool('Hide or show captions.'),
+  }),
+  def('add_track', 'Add track', 'Adds a new video or audio track.', {
+    kind: { type: 'string', enum: ['video', 'audio'] },
+  }, ['kind']),
+  def('set_track', 'Set track', 'Updates track hidden, muted, solo, locked, or gain_db.', {
+    track: str('Track name (V1, A1...).'),
+    hidden: bool('Hide video track.'),
+    muted: bool('Mute audio track.'),
+    solo: bool('Solo audio track.'),
+    locked: bool('Lock track.'),
+    gain_db: num('Track gain -60..12 dB.'),
+  }, ['track']),
+  def('set_sequence', 'Set sequence', 'Sets sequence width, height, and fps.', {
+    width: { type: 'integer' },
+    height: { type: 'integer' },
+    fps: num('Frame rate (24, 25, 30, 60...).'),
+  }),
+  def('set_marker', 'Set marker', 'Adds or edits a timeline marker.', {
+    marker_id: str('Optional existing marker id to edit.'),
+    time: num('Timeline time in seconds.'),
+    name: str('Marker label.'),
+    color: { type: 'string', enum: ['yellow', 'red', 'blue', 'green', 'purple'] },
+  }),
+  def('delete_markers', 'Delete markers', 'Deletes markers by id or all.', {
+    marker_ids: { type: 'array', items: { type: 'string' } },
+    all: bool('Delete all markers.'),
+  }),
+  def('set_in_out', 'Set In / Out', 'Sets or clears In and Out range points.', {
+    in: num('In point in seconds.'),
+    out: num('Out point in seconds.'),
+    clear: bool('Clear In/Out points.'),
+  }),
+  def('playback', 'Playback', 'Play, pause, or seek playhead.', {
+    action: { type: 'string', enum: ['play', 'pause', 'seek'] },
+    time: num('Target seconds for seek.'),
+  }, ['action']),
+  def('history', 'Undo / Redo', 'Undoes or redoes the last edit.', {
+    action: { type: 'string', enum: ['undo', 'redo'] },
+  }, ['action']),
+  def('save_project', 'Save project', 'Saves the active project if it already has a file path.', {}),
+  def('export', 'Export video', 'Exports the current timeline to an MP4 file via FFmpeg.', {
+    output_path: str('Target .mp4 file path.'),
+    width: { type: 'integer', description: 'Output width (optional).' },
+    height: { type: 'integer', description: 'Output height (optional).' },
+    loudness_target: num('Target LUFS (e.g. -14 for YouTube, -16 for podcasts).'),
+    use_in_out: bool('Export only In/Out range.'),
+  }, ['output_path']),
+];
+
+export type MCPToolExecutor = (
+  name: string,
+  args: Record<string, any>,
+  clientName: string
+) => Promise<MCPContentBlock[]>;
+
+export function handleHandshakeMessage(req: Record<string, any>): Record<string, any> | null {
+  const id = req.id;
+  const method = req.method;
+  const params = (req.params ?? {}) as Record<string, any>;
+
+  const ok = (result: Record<string, any>) => ({ jsonrpc: '2.0', id: id ?? null, result });
+
+  switch (method) {
+    case 'initialize': {
+      const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
+      return ok({
+        protocolVersion: requested,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'Editroom', version: '1.0.0' },
+        instructions: MCP_INSTRUCTIONS,
+      });
+    }
+    case 'notifications/initialized':
+      return {};
+    case 'ping':
+      return ok({});
+    case 'tools/list':
+      return ok({ tools: MCP_TOOL_DEFINITIONS });
+    case 'resources/list':
+      return ok({ resources: [] });
+    case 'resources/templates/list':
+      return ok({ resourceTemplates: [] });
+    case 'prompts/list':
+      return ok({ prompts: [] });
+    default:
+      return null;
+  }
+}
+
+export class EditroomMCPServer {
+  private server: http.Server | null = null;
+  private clients = new Map<string, MCPClientInfo>();
+  private queue: Promise<void> = Promise.resolve();
+  private listeningPort: number | null = null;
+
+  constructor(
+    private executor: MCPToolExecutor,
+    private onStatusChange?: (status: { running: boolean; port: number | null; clients: MCPClientInfo[] }) => void
+  ) {}
+
+  get port(): number | null {
+    return this.listeningPort;
+  }
+
+  get running(): boolean {
+    return this.server !== null && this.listeningPort !== null;
+  }
+
+  getConnectedClients(): MCPClientInfo[] {
+    return Array.from(this.clients.values());
+  }
+
+  async start(preferredPort = DEFAULT_MCP_PORT): Promise<number> {
+    if (this.server) return this.listeningPort ?? preferredPort;
+
+    const tryListen = (portToTry: number) =>
+      new Promise<number>((resolve, reject) => {
+        const srv = http.createServer((req, res) => void this.handleHttp(req, res));
+        srv.once('error', (err: NodeJS.ErrnoException) => {
+          srv.close();
+          reject(err);
+        });
+        srv.listen(portToTry, '127.0.0.1', () => {
+          this.server = srv;
+          const addr = srv.address() as AddressInfo | null;
+          this.listeningPort = addr?.port ?? portToTry;
+          this.notify();
+          resolve(this.listeningPort);
+        });
+      });
+
+    try {
+      return await tryListen(preferredPort);
+    } catch (err: any) {
+      if (preferredPort !== 0 && err?.code === 'EADDRINUSE') {
+        return await tryListen(0);
+      }
+      throw err;
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (!this.server) return;
+    await new Promise<void>((resolve) => {
+      this.server?.close(() => resolve());
+    });
+    this.server = null;
+    this.listeningPort = null;
+    this.notify();
+  }
+
+  private notify(): void {
+    this.onStatusChange?.({
+      running: this.running,
+      port: this.listeningPort,
+      clients: this.getConnectedClients(),
+    });
+  }
+
+  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS, DELETE');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = req.url?.split('?')[0] ?? '/';
+    if (url !== '/mcp') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+
+    let payload: any;
+    try {
+      payload = JSON.parse(bodyText);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
+      return;
+    }
+
+    if (payload?.method === 'notifications/initialized') {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+
+    const reply = await this.dispatchRpc(payload, req.headers['mcp-session-id'] as string | undefined);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(reply));
+  }
+
+  async dispatchRpc(req: Record<string, any>, sessionId?: string): Promise<Record<string, any>> {
+    if (req.method === 'initialize') {
+      const clientName = req.params?.clientInfo?.name || 'AI Agent';
+      const cid = sessionId || clientName;
+      this.clients.set(cid, { id: cid, name: clientName, lastSeen: Date.now() });
+      this.notify();
+    }
+
+    const handshake = handleHandshakeMessage(req);
+    if (handshake) return handshake;
+
+    const id = req.id ?? null;
+    if (req.method !== 'tools/call') {
+      return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } };
+    }
+
+    const params = (req.params ?? {}) as Record<string, any>;
+    const toolName = String(params.name ?? '');
+    const args = (params.arguments ?? {}) as Record<string, any>;
+    const clientName = (sessionId && this.clients.get(sessionId)?.name) || 'AI Agent';
+
+    const run = async (): Promise<Record<string, any>> => {
+      try {
+        const content = await this.executor(toolName, args, clientName);
+        return { jsonrpc: '2.0', id, result: { content, isError: false } };
+      } catch (err: any) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: err?.message || String(err) }],
+            isError: true,
+          },
+        };
+      }
+    };
+
+    // Serialize tool calls sequentially to keep timeline mutations deterministic
+    const resultPromise = this.queue.then(run, run);
+    this.queue = resultPromise.then(() => undefined, () => undefined);
+    return resultPromise;
+  }
+}

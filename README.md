@@ -1,0 +1,176 @@
+# Editroom for Windows
+
+[English](#english-summary) | [中文说明](#项目简介与初衷)
+
+面向 Windows 平台的轻量级开源非线性视频剪辑软件，基于 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT 开源协议）复刻实现。
+
+---
+
+## 项目简介与初衷
+
+原版 **[robbietilton/Editroom](https://github.com/robbietilton/Editroom)** 是由 Robbie Tilton 开发的极简、高性能视频剪辑软件，但原版约 94% 代码使用 Swift 编写并深度绑定 macOS 专属框架（`SwiftUI`、`AVFoundation`、`Metal`、`Apple Intelligence`），仅支持 Apple Silicon Mac，官方暂无 Windows 移植计划。
+
+为了让 Windows 用户也能免费、低开销地使用 Editroom 的极简交互、实时调色以及 **AI Agent MCP 时间轴操控**能力，本项目参照原版界面规范、色彩数学（`LookMath`）、快捷键体系和 MCP 工具协议，使用 **Electron + React/TypeScript + WebGL2 + FFmpeg** 从零构建了 **Windows 版 Editroom**，并在本仓库同时保留：
+
+- [`macos/`](./macos) —— 上游原版 macOS 参考源码（保留完整 MIT 参考结构，便于算法和协议对照）
+- [`windows/`](./windows) —— 本项目完整实现的 Windows 版源码、测试与打包工程
+
+---
+
+## 快速安装与使用
+
+### 1. 下载安装（推荐）
+
+前往本仓库的 [**GitHub Releases**](https://github.com/liyujinyu/Editroom-Windows/releases/latest) 下载安装程序：
+
+- **`Editroom-Windows-Setup-1.0.0.exe`**：标准 Windows 安装向导（支持自定义安装目录，自动创建桌面与开始菜单快捷方式）。
+
+> **前置依赖提示**：软件通过系统调用本机 `FFmpeg` / `ffprobe` 进行宽格式解码、波形提取与视频导出。请确保已安装 FFmpeg 并加入系统 `PATH`（或在软件内 **设置 › 通用设置** 手动指定 `ffmpeg.exe` 路径）。
+> Windows 可快速通过命令安装：`winget install Gyan.FFmpeg`
+
+### 2. 界面语言与外观
+
+- Windows 版默认启用**简体中文界面**。
+- 点击右上角齿轮按钮打开 **设置 › 通用设置**，即可在 **界面语言（简体中文 / English）**、4 套原版主题（极暗黑 / 炭灰 / 琥珀终端 / 浅色）以及时间码显示格式之间实时切换并自动保存。
+
+---
+
+## 功能对照表（Mac 原版 vs Windows 版）
+
+| 模块 | 功能特性 | Mac 原版 (`macos/`) | Windows 版 (`windows/`) | 说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| **时间轴核心** | 多轨视频/音频（V1..Vn / A1..An）、拖拽覆盖、边缘裁剪 | ✅ | ✅ | 音画联动、轨道隐藏/静音/独奏/锁定 |
+| **剪辑工具** | 选择(`V`)、剃刀(`C`)、分割(`Ctrl+K`)、波纹删除(`Shift+Del`)、合缝、音画分离 | ✅ | ✅ | 完整撤销/重做栈、多标签工程、`.editroom.json` |
+| **变速与效果** | 恒定变速、分段平滑变速曲线 (`SpeedRamp`)、定格帧、倒放 | ✅ | ✅ | 预览与导出时间积分公式一致 |
+| **转场与叠加** | `Dissolve` / `Dip to Black` / `Wipe`、文字标题、纯色块、标记与出入点 | ✅ | ✅ | 标题支持位置、字号、加粗、描边与投影 |
+| **调色与 LUT** | 8 款内置 Look、`.cube` 3D LUT 导入、5 项基础滑块、3 路色轮 | ✅ | ✅ | 统一烘焙为 `32³` 3D LUT，WebGL2 预览与 FFmpeg 导出像素对齐 |
+| **音频与导出** | 立体声 VU 电平表、波形图、多画幅(`16:9`/`9:16`/`1:1`/`4:5`)、`-14/-16/-23 LUFS` | ✅ | ✅ | 自动探测 `NVENC` / `AMF` / `QSV` 硬件加速或 `libx264` |
+| **节拍与字幕** | Spectral-flux 节拍/BPM 网格吸附、Whisper 本地转字幕 + `.srt/.vtt` | ✅ | ✅ | 支持 Python `faster-whisper`/`openai-whisper` 或 `whisper-cli.exe` |
+| **AI MCP 控轨** | 内置本地 MCP Server（`127.0.0.1:47920/mcp` + Stdio 桥接） | ✅ | ✅ | 提供 40 个工具，支持 HTTP 直连与 `ELECTRON_RUN_AS_NODE` Stdio 桥接 |
+| **多语言 UI** | 简体中文 / English 实时切换 | ❌（仅英文） | ✅ | 默认简体中文，针对 Windows 交互优化 |
+| **打包分发** | Windows 安装向导与便携目录构建 | DMG (Mac) | ✅ | NSIS 安装包 (`electron-builder`) |
+| **Roadmap** | 本地 Apple Intelligence Magic 浮窗、FCPXML 导出、遮罩/绿幕抠像/人声分离、关键帧推拉镜头 | ✅ | ⏳ 规划中 | Windows 版后续版本逐步补齐 |
+
+---
+
+## AI Agent 接入 MCP 指南
+
+启动 Editroom 后，本地 MCP Server 默认在后台开启（监听 `http://127.0.0.1:47920/mcp`）。点击顶部栏 **MCP 已就绪** 或 **设置 › AI 与 MCP** 即可一键复制配置。
+
+### 方式一：Streamable HTTP 直连（推荐）
+
+适用于 **Antigravity、Claude Code** 及支持 HTTP MCP 的 Agent（需先打开 Editroom 软件）：
+
+```json
+{
+  "mcpServers": {
+    "editroom": {
+      "url": "http://127.0.0.1:47920/mcp"
+    }
+  }
+}
+```
+
+### 方式二：命令行 Stdio 桥接
+
+适用于 **Claude Desktop、Codex** 等仅支持 `command` 启动的客户端（未启动软件时调用工具会自动拉起 GUI）：
+
+```json
+{
+  "mcpServers": {
+    "editroom": {
+      "command": "C:\\Program Files\\Editroom\\Editroom.exe",
+      "args": [
+        "C:\\Program Files\\Editroom\\resources\\app.asar\\dist-electron\\electron\\mcpBridge.js"
+      ],
+      "env": {
+        "ELECTRON_RUN_AS_NODE": "1"
+      }
+    }
+  }
+}
+```
+> 若以绿色免安装版或源码目录运行，可在软件内 **设置 › AI 与 MCP** 中直接复制当前运行路径自动填充后的配置。
+
+---
+
+## 源码开发、测试与打包
+
+### 环境要求
+- Windows 10 / 11 (x64)
+- Node.js 20+
+- FFmpeg & ffprobe（在系统 `PATH` 中）
+
+### 常用命令
+
+```powershell
+cd windows
+npm install
+
+# 启动 Vite 热重载 + Electron 开发模式
+npm run dev
+
+# 类型检查与生产构建
+npm run typecheck
+npm run build
+
+# 运行 Vitest 单元测试与 FFmpeg / MCP 集成测试
+npm test
+
+# 打包 Windows NSIS 安装程序（输出至 windows/dist/）
+npm run package:win
+```
+
+---
+
+## 仓库目录结构
+
+```text
+Editroom-Windows/
+├── .github/workflows/          # GitHub Actions CI 自动构建与发版工作流
+├── macos/                      # 上游 robbietilton/Editroom macOS 原版参考源码
+├── windows/                    # Windows 版完整源码
+│   ├── electron/               # Electron 主进程、FFmpeg 管线、节拍检测、Whisper、MCP Server & Bridge
+│   ├── src/
+│   │   ├── shared/             # 工程数据模型、LookMath 色彩引擎、时间轴纯函数、快捷键、i18n 词典
+│   │   ├── engine/             # WebGL2 3D LUT 实时合成器与音频电平分析
+│   │   ├── store/              # Zustand 状态与撤销/重做栈、MCP 指令桥接
+│   │   └── components/         # TitleBar、LibraryView、PreviewView、InspectorView、TimelinePanel 等
+│   ├── tests/                  # Vitest 单元测试与 FFmpeg / MCP 端到端集成测试
+│   └── package.json
+├── CONTRIBUTING.md             # 仓库协作、目录与发版规范
+├── LICENSE                     # MIT 开源许可证
+└── README.md
+```
+
+---
+
+## 引用与致谢
+
+- 原版 macOS 项目：Robbie Tilton — [robbietilton/Editroom](https://github.com/robbietilton/Editroom)（MIT License）
+- 媒体处理底层：[FFmpeg](https://ffmpeg.org/)（LGPL 2.1+ / GPL）
+
+如果你在项目、文章、视频或二次开发中使用、引用或派生了本仓库，请按以下格式保留致谢与来源链接：
+
+```bibtex
+@software{editroom_windows_2026,
+  title  = {Editroom for Windows},
+  author = {liyujinyu and Contributors},
+  url    = {https://github.com/liyujinyu/Editroom-Windows},
+  note   = {Windows port based on robbietilton/Editroom (MIT License)},
+  year   = {2026}
+}
+```
+
+或在文字说明中标注：
+> 基于开源项目 [Editroom-Windows](https://github.com/liyujinyu/Editroom-Windows)（复刻自 [robbietilton/Editroom](https://github.com/robbietilton/Editroom)，MIT 协议）。
+
+---
+
+## English Summary
+
+**Editroom for Windows** is an open-source Windows port of [robbietilton/Editroom](https://github.com/robbietilton/Editroom) (MIT), built with **Electron, React, TypeScript, WebGL2, and FFmpeg**.
+
+- Both the original macOS reference (`macos/`) and the full Windows implementation (`windows/`) are included in this repository.
+- Features multi-track timeline editing, real-time 32³ 3D LUT color grading (`.cube` + 8 built-in looks), speed ramps, beat detection & beat-snap, Whisper / SRT captions, loudness-normalized FFmpeg export (`-14` / `-16` / `-23` LUFS), bilingual UI (`简体中文` default / `English`), and a built-in **40-tool MCP Server** (`http://127.0.0.1:47920/mcp` and `ELECTRON_RUN_AS_NODE=1` stdio bridge).
+- Download the installer from [Releases](https://github.com/liyujinyu/Editroom-Windows/releases/latest) or build from source in `windows/`.
